@@ -29,183 +29,41 @@ jobs:
             const pr = context.payload.pull_request;
             const owner = context.repo.owner;
             const repo = context.repo.repo;
-            const body = pr.body || "";
             const title = (pr.title || "").trim();
 
             const errors = [];
             const warnings = [];
 
-            const issueRefRegex =
-              /(?:^|[\s(])(?:(?<repo>[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(?<number>\d+)\b/g;
-
-            function uniqueById(items) {
-              const map = new Map();
-              for (const item of items) {
-                map.set(item.id ?? `${item.repository?.nameWithOwner || ""}#${item.number}`, item);
-              }
-              return [...map.values()];
-            }
-
-            function extractIssueReferencesFromBody(text) {
-              const refs = [];
-            
-              for (const match of text.matchAll(issueRefRegex)) {
-                const repoName = match.groups?.repo || `${owner}/${repo}`;
-                const number = Number(match.groups?.number);
-            
-                refs.push({
-                  repository: { nameWithOwner: repoName },
-                  number,
-                });
-              }
-            
-              return refs;
-            }
-            
-            async function filterOutPullRequestsFromBodyReferences(refs) {
-              const validated = [];
-            
-              for (const ref of refs) {
-                try {
-                  const [refOwner, refRepo] = ref.repository.nameWithOwner.split("/");
-            
-                  const { data } = await github.rest.issues.get({
-                    owner: refOwner,
-                    repo: refRepo,
-                    issue_number: ref.number,
-                  });
-            
-                  // GitHub returns a pull_request field when the number belongs to a PR.
-                  if (!data.pull_request) {
-                    validated.push({
-                      id: data.node_id,
-                      number: data.number,
-                      repository: { nameWithOwner: ref.repository.nameWithOwner },
-                    });
-                  }
-                } catch (e) {
-                  warnings.push(
-                    `Could not validate whether ${ref.repository.nameWithOwner}#${ref.number} is an issue or a pull request.`
-                  );
-                }
-              }
-            
-              return validated;
-            }
-
-            async function getSameRepoManuallyLinkedIssues(prNodeId) {
-              // Best-effort same-repository manual-link detection.
-              // Scans issue timeline ConnectedEvent entries and looks for this PR as the source.
-              const found = new Map();
-
-              let issuesCursor = null;
-              let issuesHasNextPage = true;
-              let scannedPages = 0;
-              const maxIssuePages = 10; // safety cap
-
-              while (issuesHasNextPage && scannedPages < maxIssuePages) {
-                const query = `
-                  query($owner: String!, $repo: String!, $cursor: String) {
-                    repository(owner: $owner, name: $repo) {
-                      issues(
-                        first: 100,
-                        after: $cursor,
-                        states: [OPEN, CLOSED],
-                        orderBy: {field: UPDATED_AT, direction: DESC}
-                      ) {
-                        nodes {
-                          number
-                          timelineItems(first: 20, itemTypes: [CONNECTED_EVENT]) {
-                            nodes {
-                              __typename
-                              ... on ConnectedEvent {
-                                source {
-                                  __typename
-                                  ... on PullRequest {
-                                    id
-                                    number
-                                  }
-                                }
-                                subject {
-                                  __typename
-                                  ... on Issue {
-                                    id
-                                    number
-                                  }
-                                }
-                              }
-                            }
-                          }
-                        }
-                        pageInfo {
-                          hasNextPage
-                          endCursor
-                        }
+            // GitHub includes both closing keywords and current manual links.
+            // A plain mention or a historical connection is not a link.
+            const { repository } = await github.graphql(`
+              query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    closingIssuesReferences(first: 10) {
+                      nodes {
+                        number
+                        repository { nameWithOwner }
                       }
                     }
                   }
-                `;
-
-                const res = await github.graphql(query, {
-                  owner,
-                  repo,
-                  cursor: issuesCursor,
-                });
-
-                const issuesConn = res.repository?.issues;
-                if (!issuesConn) break;
-
-                for (const issue of issuesConn.nodes || []) {
-                  for (const item of issue.timelineItems?.nodes || []) {
-                    if (
-                      item?.__typename === "ConnectedEvent" &&
-                      item?.source?.__typename === "PullRequest" &&
-                      item?.source?.id === prNodeId &&
-                      item?.subject?.__typename === "Issue"
-                    ) {
-                      found.set(item.subject.id, {
-                        id: item.subject.id,
-                        number: item.subject.number,
-                        repository: { nameWithOwner: `${owner}/${repo}` },
-                      });
-                    }
-                  }
                 }
-
-                issuesHasNextPage = issuesConn.pageInfo?.hasNextPage || false;
-                issuesCursor = issuesConn.pageInfo?.endCursor || null;
-                scannedPages += 1;
               }
+            `, { owner, repo, number: pr.number });
 
-              if (issuesHasNextPage) {
-                warnings.push(
-                  "Manual-link scan hit the page cap before exhausting all issues. Increase maxIssuePages if needed."
-                );
-              }
-
-              return [...found.values()];
+            const linkedIssues = repository?.pullRequest?.closingIssuesReferences?.nodes?.filter(Boolean);
+            if (!linkedIssues) {
+              core.setFailed("GitHub did not return the linked issues for this PR. Re-run the check.");
+              return;
             }
-
-            // 1) Detect linked issues
-            // Policy passes if either:
-            // - the PR body references at least one issue
-            // - a same-repository manual sidebar link is detected
-            const rawBodyReferences = extractIssueReferencesFromBody(body);
-            const issuesMentionedInBody = await filterOutPullRequestsFromBodyReferences(rawBodyReferences);
-            const manualLinkedIssues = await getSameRepoManuallyLinkedIssues(pr.node_id);
-
-            const linkedIssues = uniqueById([
-              ...issuesMentionedInBody,
-              ...manualLinkedIssues,
-            ]);
-
             if (linkedIssues.length === 0) {
               errors.push(
-                "PR must reference at least one issue in the description or be linked to one issue through the sidebar."
+                "Link at least one issue in the Development sidebar and re-run this check. " +
+                "For PRs targeting the default branch, you can also add 'Fixes #123' to the PR description."
               );
             }
 
-            // 2) Review status
+            // Review status
             // Keep this as a warning. Use branch protection / rulesets for hard enforcement.
             const reviews = await github.paginate(github.rest.pulls.listReviews, {
               owner,
@@ -221,32 +79,16 @@ jobs:
               );
             }
 
-            // 3) Helpful diagnostics
-            if (issuesMentionedInBody.length > 0) {
-              const crossRepoBodyRefs = issuesMentionedInBody.filter(
-                issue => issue.repository?.nameWithOwner !== `${owner}/${repo}`
-              );
-
-              if (crossRepoBodyRefs.length > 0) {
-                warnings.push(
-                  "Cross-repository issue references were found in the PR description. Manual sidebar-link validation only covers the current repository."
-                );
-              }
-            }
-
-            if (manualLinkedIssues.length > 0) {
-              warnings.push(
-                "Manual sidebar links were detected only within the current repository. Cross-repository manual links are not fully validated by this workflow."
-              );
+            const issueNames = linkedIssues.map(issue => `${issue.repository.nameWithOwner}#${issue.number}`);
+            if (linkedIssues.some(issue => issue.repository.nameWithOwner !== `${owner}/${repo}`)) {
+              warnings.push("This PR links to an issue in another repository.");
             }
 
             const summary = [];
             summary.push("## PR Governance Report");
             summary.push(`- PR #${pr.number}`);
             summary.push(`- Title: ${title}`);
-            summary.push(`- Issues referenced in PR body: ${issuesMentionedInBody.length}`);
-            summary.push(`- Same-repository manual-linked issues detected: ${manualLinkedIssues.length}`);
-            summary.push(`- Total linked issues accepted by policy: ${linkedIssues.length}`);
+            summary.push(`- Linked issues: ${issueNames.join(", ") || "None"}`);
             summary.push(`- Files changed: ${pr.changed_files}`);
             summary.push(`- Additions: ${pr.additions}`);
             summary.push(`- Deletions: ${pr.deletions}`);
